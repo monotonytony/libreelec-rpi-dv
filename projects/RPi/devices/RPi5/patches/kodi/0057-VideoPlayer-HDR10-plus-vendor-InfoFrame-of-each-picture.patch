@@ -1,0 +1,252 @@
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+index 139594c..5774053 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.cpp
+@@ -57,6 +57,8 @@ void VideoPicture::Reset()
+   pict_type = 0;
+ 
+   hdrType = StreamHdrType::HDR_TYPE_NONE;
++  hdr10PlusVsif.fill(0);
++  hasHdr10PlusVsif = false;
+   doviProfile = 0;
+   doviLevel = 0;
+   doviCompatibility = 0;
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+index 63fb569..85c34ac 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h
+@@ -18,6 +18,7 @@ extern "C" {
+ #include <libavutil/mastering_display_metadata.h>
+ }
+ 
++#include <array>
+ #include <map>
+ #include <memory>
+ #include <string>
+@@ -84,6 +85,9 @@ public:
+ 
+   StreamHdrType hdrType;
+   StreamHdrType hdrTypeAlt;
++  //! HDR10+ vendor InfoFrame payload (27 bytes, OUI first) of this picture, when it carries one
++  std::array<uint8_t, 27> hdr10PlusVsif{};
++  bool hasHdr10PlusVsif = false;
+   std::string strDVELType;
+   int doviProfile = 0; //!< the Dolby Vision profile (the stream's configuration record), 0 if none
+   int doviLevel = 0; //!< the Dolby Vision level (the configuration record)
+diff --git a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+index 1a4bd99..ee0cfb9 100644
+--- a/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodecDRMPRIME.cpp
+@@ -20,6 +20,7 @@
+ #include "settings/lib/Setting.h"
+ #include "threads/SingleLock.h"
+ #include "utils/CPUInfo.h"
++#include "utils/HDR10PlusVsif.h"
+ #include "utils/StringUtils.h"
+ #include "utils/log.h"
+ 
+@@ -717,14 +718,25 @@ bool CDVDVideoCodecDRMPRIME::SetPictureParams(VideoPicture* pVideoPicture, AVFra
+       pVideoPicture->doviProfile ? m_hints.dovi.dv_bl_signal_compatibility_id : 0;
+ 
+   if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10 ||
++      pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10PLUS ||
+       pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+   {
+     AVFrameSideData* sd = av_frame_get_side_data(m_pFrame, AV_FRAME_DATA_DYNAMIC_HDR_PLUS);
+     if (sd)
+     {
++      if (sd->size >= sizeof(AVDynamicHDRPlus))
++      {
++        const auto payload = KODI::UTILS::HDR10PLUS::MakeVsif(
++            *reinterpret_cast<const AVDynamicHDRPlus*>(sd->data));
++        if (payload)
++        {
++          pVideoPicture->hdr10PlusVsif = *payload;
++          pVideoPicture->hasHdr10PlusVsif = true;
++        }
++      }
+       if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_HDR10)
+         pVideoPicture->hdrType = StreamHdrType::HDR_TYPE_HDR10PLUS;
+-      else
++      else if (pVideoPicture->hdrType == StreamHdrType::HDR_TYPE_DOLBYVISION)
+         pVideoPicture->hdrTypeAlt = StreamHdrType::HDR_TYPE_HDR10PLUS;
+     }
+   }
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+index d96a00e..47d7ad6 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.cpp
+@@ -57,6 +57,7 @@ CRendererDRMPRIME::~CRendererDRMPRIME()
+   winSystem->SetGuiCompositing(false);
+   winSystem->SetHDR(nullptr);
+   winSystem->SetColorimetry(nullptr);
++  winSystem->SetHDR10Plus(nullptr);
+   winSystem->SetDolbyVision(DolbyVisionOutput::OFF);
+ }
+ 
+@@ -292,6 +293,24 @@ DolbyVisionOutput GetDolbyVisionInfoframe(const CVideoSettings& settings)
+ } // namespace
+ #endif
+ 
++void CRendererDRMPRIME::UpdateHDR10PlusOutput(const VideoPicture& picture)
++{
++  auto* winSystem = static_cast<CWinSystemGbm*>(CServiceBroker::GetWinSystem());
++  if (!winSystem)
++    return;
++
++  bool use = picture.hasHdr10PlusVsif;
++#if defined(HAVE_PIDV)
++  // both dynamic formats take the connector's vendor slot: the DV tunnel wins
++  if (m_dolbyVision)
++    use = false;
++#endif
++  if (use)
++    use = winSystem->GetDisplayHDRCapabilities().SupportsHDR10Plus();
++
++  winSystem->SetHDR10Plus(use ? &picture.hdr10PlusVsif : nullptr);
++}
++
+ bool CRendererDRMPRIME::SetDolbyVisionOutput(const VideoPicture& picture)
+ {
+ #if defined(HAVE_PIDV)
+@@ -808,6 +827,8 @@ void CRendererDRMPRIME::RenderUpdate(
+   if (!buffer || !buffer->IsValid())
+     return;
+ 
++  UpdateHDR10PlusOutput(buffer->GetPicture());
++
+   if (!m_videoLayerBridge)
+   {
+     CWinSystemGbm* winSystem = static_cast<CWinSystemGbm*>(CServiceBroker::GetWinSystem());
+diff --git a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
+index a1aec37..8515ec8 100644
+--- a/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
++++ b/xbmc/cores/VideoPlayer/VideoRenderers/HwDecRender/RendererDRMPRIME.h
+@@ -57,6 +57,7 @@ protected:
+ 
+ private:
+   void SetHDROutput(const VideoPicture& picture);
++  void UpdateHDR10PlusOutput(const VideoPicture& picture);
+   bool SetDolbyVisionOutput(const VideoPicture& picture);
+   void ResetDolbyVisionOutput(const VideoPicture& picture);
+   void UpdateDolbyVisionOutput(const VideoPicture& picture);
+diff --git a/xbmc/utils/HDR10PlusVsif.h b/xbmc/utils/HDR10PlusVsif.h
+new file mode 100644
+index 0000000..6706b56
+--- /dev/null
++++ b/xbmc/utils/HDR10PlusVsif.h
+@@ -0,0 +1,114 @@
++/*
++ *  Copyright (C) 2026 Team Kodi (HDR10+ VSIF helper)
++ *  This file is part of Kodi - https://kodi.tv
++ *
++ *  SPDX-License-Identifier: GPL-2.0-or-later
++ *  See LICENSES/README.md for more information.
++ */
++
++#pragma once
++
++extern "C"
++{
++#include <libavutil/hdr_dynamic_metadata.h>
++}
++
++#include <algorithm>
++#include <array>
++#include <cstddef>
++#include <cstdint>
++#include <optional>
++
++namespace KODI
++{
++namespace UTILS
++{
++namespace HDR10PLUS
++{
++
++//! The payload of the HDR10+ vendor-specific InfoFrame: PB1..PB27, the IEEE OUI
++//! of HDR10+ Technologies (90-84-8B, least significant byte first) and 24 bytes
++//! of SMPTE ST 2094-40 metadata, laid out as the HDR10+ technical specification
++//! lays it out (same layout as CoreELEC's am_hdr10_plus / hdmitx_set_hdr10plus_pkt).
++constexpr std::size_t VSIF_PAYLOAD_SIZE = 27;
++using Payload = std::array<uint8_t, VSIF_PAYLOAD_SIZE>;
++
++/*!
++ * \brief A rational of FFmpeg, in the units SMPTE ST 2094-40 codes it in (den),
++ *        rounded, never negative
++ */
++inline int64_t Coded(AVRational q, int64_t den)
++{
++  if (q.den <= 0 || q.num <= 0)
++    return 0;
++  if (q.den == den)
++    return q.num;
++  return (static_cast<int64_t>(q.num) * den + q.den / 2) / q.den;
++}
++
++/*!
++ * \brief A value in 1/100000 (average_maxrgb, percentiles) as the InfoFrame
++ *        codes it: units of 16/10000, rounded, 255 at most
++ */
++inline uint8_t CodedMaxRgb(int64_t coded)
++{
++  const int64_t v = coded / 10;
++  return static_cast<uint8_t>(std::min<int64_t>(255, (v + (1 << 3)) >> 4));
++}
++
++/*!
++ * \brief The payload of the HDR10+ vendor InfoFrame of a picture, from its
++ *        SMPTE ST 2094-40 (application 4) metadata as FFmpeg gives it
++ *        (AV_FRAME_DATA_DYNAMIC_HDR_PLUS). Nothing without a window, or for an
++ *        application version above 1.
++ */
++inline std::optional<Payload> MakeVsif(const AVDynamicHDRPlus& m)
++{
++  if (m.num_windows < 1 || m.application_version > 1)
++    return std::nullopt;
++
++  const AVHDRPlusColorTransformParams& w = m.params[0];
++  Payload p{};
++  p[0] = 0x8B;
++  p[1] = 0x84;
++  p[2] = 0x90;
++
++  const int64_t targeted = Coded(m.targeted_system_display_maximum_luminance, 1);
++  const int64_t targetedCode = targeted < 1024 ? std::min<int64_t>(31, (targeted + 16) >> 5) : 31;
++  p[3] = static_cast<uint8_t>(((m.application_version & 0x3) << 6) | ((targetedCode & 0x1F) << 1));
++
++  p[4] = CodedMaxRgb(Coded(w.average_maxrgb, 100000));
++
++  const unsigned int count = std::min<unsigned int>(w.num_distribution_maxrgb_percentiles, 15);
++  for (unsigned int i = 0; i < 9; ++i)
++  {
++    unsigned int from = i;
++    if (i == 8 && m.application_version == 0 && count == 10)
++      from = 9;
++    const int64_t coded = from < count ? Coded(w.distribution_maxrgb[from].percentile, 100000) : 0;
++    if (i == 2 && m.application_version != 0)
++      p[5 + i] = static_cast<uint8_t>(std::min<int64_t>(255, coded));
++    else
++      p[5 + i] = CodedMaxRgb(coded);
++  }
++
++  if (w.tone_mapping_flag)
++  {
++    const unsigned int anchors = std::min<unsigned int>(w.num_bezier_curve_anchors, 9);
++    const int64_t kneeX = std::min<int64_t>(1023, (Coded(w.knee_point_x, 4095) + 2) >> 2);
++    const int64_t kneeY = std::min<int64_t>(1023, (Coded(w.knee_point_y, 4095) + 2) >> 2);
++    p[14] = static_cast<uint8_t>(((anchors & 0xF) << 4) | ((kneeX >> 6) & 0xF));
++    p[15] = static_cast<uint8_t>(((kneeX & 0x3F) << 2) | ((kneeY >> 8) & 0x3));
++    p[16] = static_cast<uint8_t>(kneeY & 0xFF);
++    for (unsigned int i = 0; i < anchors; ++i)
++      p[17 + i] = static_cast<uint8_t>(
++          std::min<int64_t>(255, (Coded(w.bezier_curve_anchors[i], 1023) + 2) >> 2));
++  }
++
++  p[26] = 0x40;
++  return p;
++}
++
++} // namespace HDR10PLUS
++} // namespace UTILS
++} // namespace KODI

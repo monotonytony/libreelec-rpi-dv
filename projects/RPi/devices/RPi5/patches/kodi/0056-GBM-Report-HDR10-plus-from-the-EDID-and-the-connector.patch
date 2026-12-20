@@ -1,0 +1,150 @@
+diff --git a/xbmc/utils/DisplayInfo.cpp b/xbmc/utils/DisplayInfo.cpp
+index cb60ffe..028a84b 100644
+--- a/xbmc/utils/DisplayInfo.cpp
++++ b/xbmc/utils/DisplayInfo.cpp
+@@ -121,6 +121,12 @@ void CDisplayInfo::Parse()
+ 
+               break;
+             }
++            case DI_CTA_DATA_BLOCK_HDR10PLUS:
++            {
++              m_hdr10plus = di_cta_data_block_get_hdr10plus(block);
++
++              break;
++            }
+             default:
+               break;
+           }
+@@ -175,6 +181,10 @@ void CDisplayInfo::LogInfo() const
+   if (m_dolby_video)
+     CLog::Log(LOGINFO, "[display-info] dolby vision: version {}, standard mode: {}",
+               static_cast<int>(m_dolby_video->version), GetDolbyVisionStandardVersion() >= 0);
++
++  if (m_hdr10plus)
++    CLog::Log(LOGINFO, "[display-info] hdr10+: version {}, peak {} nits, full frame peak {} nits",
++              m_hdr10plus->version, m_hdr10plus->peak_lum, m_hdr10plus->ff_peak_lum);
+ }
+ 
+ int CDisplayInfo::GetDolbyVisionStandardVersion() const
+diff --git a/xbmc/utils/DisplayInfo.h b/xbmc/utils/DisplayInfo.h
+index 7610621..981b2c7 100644
+--- a/xbmc/utils/DisplayInfo.h
++++ b/xbmc/utils/DisplayInfo.h
+@@ -17,6 +17,7 @@ struct di_info;
+ struct di_cta_colorimetry_block;
+ struct di_cta_hdr_static_metadata_block;
+ struct di_cta_dolby_video_block;
++struct di_cta_hdr10plus_block;
+ 
+ namespace KODI
+ {
+@@ -74,6 +75,12 @@ public:
+    */
+   int GetDolbyVisionStandardVersion() const;
+ 
++  /*!
++   * \brief Whether the sink's CTA data blocks carry the HDR10+ vendor-specific block
++   * (OUI 90-84-8B).
++   */
++  bool SupportsHDR10Plus() const { return m_hdr10plus != nullptr; }
++
+ private:
+   explicit CDisplayInfo(const std::vector<uint8_t>& edid);
+ 
+@@ -94,6 +101,7 @@ private:
+   const di_cta_colorimetry_block* m_colorimetry = nullptr;
+   const di_cta_hdr_static_metadata_block* m_hdr_static_metadata = nullptr;
+   const di_cta_dolby_video_block* m_dolby_video = nullptr;
++  const di_cta_hdr10plus_block* m_hdr10plus = nullptr;
+ };
+ 
+ } // namespace UTILS
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.cpp b/xbmc/windowing/gbm/WinSystemGbm.cpp
+index 57635e1..3a123a6 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.cpp
++++ b/xbmc/windowing/gbm/WinSystemGbm.cpp
+@@ -686,6 +686,10 @@ CHDRCapabilities CWinSystemGbm::GetDisplayHDRCapabilities() const
+       connector->SupportsProperty("Dolby Vision"))
+     caps.SetDolbyVision();
+ 
++  if (m_info->SupportsHDR10Plus() && connector &&
++      connector->SupportsProperty("HDR10PLUS_VSIF"))
++    caps.SetHDR10Plus();
++
+   return caps;
+ }
+ 
+@@ -759,3 +763,44 @@ DolbyVisionOutput CWinSystemGbm::GetDolbyVisionDefaultOutput() const
+ 
+   return DolbyVisionOutput::HDMI_VSIF;
+ }
++
++bool CWinSystemGbm::SetHDR10Plus(const std::array<uint8_t, 27>* payload)
++{
++  auto drm = std::dynamic_pointer_cast<CDRMAtomic>(m_DRM);
++  if (!drm)
++    return false;
++
++  auto connector = drm->GetConnector();
++  if (!connector || !connector->SupportsProperty("HDR10PLUS_VSIF"))
++    return false;
++
++  if (!payload)
++  {
++    if (m_hdr10PlusPayload)
++    {
++      CLog::LogF(LOGDEBUG, "clearing HDR10PLUS_VSIF");
++      drm->AddProperty(connector, "HDR10PLUS_VSIF", 0);
++      m_hdr10PlusBlob.Reset();
++      m_hdr10PlusPayload.reset();
++      drm->SetActive(true);
++    }
++    return false;
++  }
++
++  if (m_hdr10PlusPayload && *m_hdr10PlusPayload == *payload)
++    return true;
++
++  CDRMPropertyBlob blob(drm->GetFileDescriptor(), payload->data(), payload->size());
++  if (!blob.IsValid())
++  {
++    CLog::LogF(LOGERROR, "failed to create the HDR10PLUS_VSIF blob");
++    return false;
++  }
++
++  m_hdr10PlusBlob = std::move(blob);
++  m_hdr10PlusPayload = *payload;
++  drm->AddProperty(connector, "HDR10PLUS_VSIF", m_hdr10PlusBlob.Get());
++  drm->SetActive(true);
++  CLog::LogF(LOGDEBUG, "setting connector HDR10PLUS_VSIF");
++  return true;
++}
+diff --git a/xbmc/windowing/gbm/WinSystemGbm.h b/xbmc/windowing/gbm/WinSystemGbm.h
+index 024d087..22db62a 100644
+--- a/xbmc/windowing/gbm/WinSystemGbm.h
++++ b/xbmc/windowing/gbm/WinSystemGbm.h
+@@ -19,6 +19,7 @@
+ 
+ #include "platform/linux/input/LibInputHandler.h"
+ 
++#include <array>
+ #include <optional>
+ #include <utility>
+ 
+@@ -90,6 +91,7 @@ public:
+    * \return false if the connector can't signal it
+    */
+   bool SetDolbyVision(DolbyVisionOutput output);
++  bool SetHDR10Plus(const std::array<uint8_t, 27>* payload);
+   //! \brief The infoframe the sink's EDID suggests: Dolby's for a version 2 data block
+   DolbyVisionOutput GetDolbyVisionDefaultOutput() const;
+ 
+@@ -137,6 +139,8 @@ protected:
+ 
+ private:
+   CDRMPropertyBlob m_hdrBlob;
++  CDRMPropertyBlob m_hdr10PlusBlob;
++  std::optional<std::array<uint8_t, 27>> m_hdr10PlusPayload;
+   KODI::UTILS::Eotf m_eotf = KODI::UTILS::Eotf::TRADITIONAL_SDR;
+   KODI::UTILS::Colorimetry m_colorimetry = KODI::UTILS::Colorimetry::DEFAULT;
+   DolbyVisionOutput m_dolbyVision = DolbyVisionOutput::OFF;
