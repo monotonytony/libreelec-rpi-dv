@@ -36,6 +36,10 @@ Display refresh rate is adjusted to the video on start/stop (23.976 Hz for
 The Dolby Vision tunnel keeps priority when a stream carries both: the
 renderer clears the HDR10+ blob while Dolby Vision is active.
 
+On the tested setup, hybrid Dolby Vision + HDR10+ files also play with the
+HDR10+ fallback as expected: no slowdown, no stutter, no artefacts and no
+bug observed during playback, seeking or refresh-rate switching.
+
 Build as usual:
 
 ```sh
@@ -103,5 +107,4 @@ changes.
 
 ---
 
-Built, tested and documented with the **DeepSeek** assistant (Kitt) on the
-OpenClaw gateway.
+Built, tested and documented with the **DeepSeek** assistant.
