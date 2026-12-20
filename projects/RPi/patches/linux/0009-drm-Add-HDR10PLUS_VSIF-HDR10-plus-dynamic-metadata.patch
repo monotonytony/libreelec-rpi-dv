@@ -1,0 +1,241 @@
+diff --git a/drivers/gpu/drm/drm_atomic_state_helper.c b/drivers/gpu/drm/drm_atomic_state_helper.c
+index 29c533b..121ea8e 100644
+--- a/drivers/gpu/drm/drm_atomic_state_helper.c
++++ b/drivers/gpu/drm/drm_atomic_state_helper.c
+@@ -656,6 +656,8 @@ __drm_atomic_helper_connector_duplicate_state(struct drm_connector *connector,
+ 
+ 	if (state->hdr_output_metadata)
+ 		drm_property_blob_get(state->hdr_output_metadata);
++	if (state->hdr10plus_vsif)
++		drm_property_blob_get(state->hdr10plus_vsif);
+ 
+ 	/* Don't copy over a writeback job, they are used only once */
+ 	state->writeback_job = NULL;
+@@ -706,6 +708,7 @@ __drm_atomic_helper_connector_destroy_state(struct drm_connector_state *state)
+ 		drm_writeback_cleanup_job(state->writeback_job);
+ 
+ 	drm_property_blob_put(state->hdr_output_metadata);
++	drm_property_blob_put(state->hdr10plus_vsif);
+ }
+ EXPORT_SYMBOL(__drm_atomic_helper_connector_destroy_state);
+ 
+diff --git a/drivers/gpu/drm/drm_atomic_uapi.c b/drivers/gpu/drm/drm_atomic_uapi.c
+index 81a2695..dd4d35b 100644
+--- a/drivers/gpu/drm/drm_atomic_uapi.c
++++ b/drivers/gpu/drm/drm_atomic_uapi.c
+@@ -36,6 +36,7 @@
+ #include <drm/drm_writeback.h>
+ #include <drm/drm_vblank.h>
+ #include <drm/drm_colorop.h>
++#include <drm/drm_hdr10plus.h>
+ 
+ #include <linux/export.h>
+ #include <linux/dma-fence.h>
+@@ -944,6 +945,21 @@ static int drm_atomic_connector_set_property(struct drm_connector *connector,
+ 				-1, sizeof(struct hdr_output_metadata), -1,
+ 				&replaced);
+ 		return ret;
++	} else if (property == config->hdr10plus_vsif_property) {
++		/* The HDR10+ vendor InfoFrame payload, exactly (drm_hdr10plus.h) */
++		ret = drm_property_replace_blob_from_id(dev,
++				&state->hdr10plus_vsif,
++				val,
++				-1, DRM_HDR10PLUS_VSIF_SIZE, -1,
++				&replaced);
++		if (!ret && state->hdr10plus_vsif &&
++		    !drm_hdr10plus_vsif_valid(state->hdr10plus_vsif->data,
++					      state->hdr10plus_vsif->length)) {
++			drm_dbg_atomic(dev, "[CONNECTOR:%d:%s] HDR10PLUS_VSIF without the HDR10+ OUI\n",
++				       connector->base.id, connector->name);
++			ret = -EINVAL;
++		}
++		return ret;
+ 	} else if (property == config->aspect_ratio_property) {
+ 		state->picture_aspect_ratio = val;
+ 	} else if (property == config->content_type_property) {
+@@ -1068,6 +1084,8 @@ drm_atomic_connector_get_property(struct drm_connector *connector,
+ 	} else if (property == config->hdr_output_metadata_property) {
+ 		*val = state->hdr_output_metadata ?
+ 			state->hdr_output_metadata->base.id : 0;
++	} else if (property == config->hdr10plus_vsif_property) {
++		*val = state->hdr10plus_vsif ? state->hdr10plus_vsif->base.id : 0;
+ 	} else if (property == config->content_protection_property) {
+ 		*val = state->content_protection;
+ 	} else if (property == config->hdcp_content_type_property) {
+diff --git a/drivers/gpu/drm/drm_connector.c b/drivers/gpu/drm/drm_connector.c
+index a14d4ba..d6136f4 100644
+--- a/drivers/gpu/drm/drm_connector.c
++++ b/drivers/gpu/drm/drm_connector.c
+@@ -2130,6 +2130,12 @@ int drm_connector_create_standard_properties(struct drm_device *dev)
+ 		return -ENOMEM;
+ 	dev->mode_config.hdr_output_metadata_property = prop;
+ 
++	prop = drm_property_create(dev, DRM_MODE_PROP_BLOB,
++				   "HDR10PLUS_VSIF", 0);
++	if (!prop)
++		return -ENOMEM;
++	dev->mode_config.hdr10plus_vsif_property = prop;
++
+ 	return 0;
+ }
+ 
+@@ -3173,6 +3179,23 @@ void drm_connector_attach_hdr_output_metadata_property(struct drm_connector *con
+ }
+ EXPORT_SYMBOL(drm_connector_attach_hdr_output_metadata_property);
+ 
++/**
++ * drm_connector_attach_hdr10plus_vsif_property - attach "HDR10PLUS_VSIF" property
++ * @connector: connector to attach the property on.
++ *
++ * For a driver that sends the HDR10+ vendor-specific InfoFrame of
++ * &drm_connector_state.hdr10plus_vsif on this connector (see "HDR10PLUS_VSIF" in
++ * the standard connector properties).
++ */
++void drm_connector_attach_hdr10plus_vsif_property(struct drm_connector *connector)
++{
++	struct drm_device *dev = connector->dev;
++	struct drm_property *prop = dev->mode_config.hdr10plus_vsif_property;
++
++	drm_object_attach_property(&connector->base, prop, 0);
++}
++EXPORT_SYMBOL(drm_connector_attach_hdr10plus_vsif_property);
++
+ /**
+  * drm_connector_attach_broadcast_rgb_property - attach "Broadcast RGB" property
+  * @connector: connector to attach the property on.
+@@ -3433,6 +3456,27 @@ bool drm_connector_atomic_hdr_metadata_equal(struct drm_connector_state *old_sta
+ }
+ EXPORT_SYMBOL(drm_connector_atomic_hdr_metadata_equal);
+ 
++/**
++ * drm_connector_atomic_hdr10plus_vsif_equal - checks if the HDR10+ payload changed
++ * @old_state: old connector state to compare
++ * @new_state: new connector state to compare
++ *
++ * True if both states send the same HDR10+ vendor-specific InfoFrame, or none.
++ */
++bool drm_connector_atomic_hdr10plus_vsif_equal(const struct drm_connector_state *old_state,
++					       const struct drm_connector_state *new_state)
++{
++	const struct drm_property_blob *old_blob = old_state->hdr10plus_vsif;
++	const struct drm_property_blob *new_blob = new_state->hdr10plus_vsif;
++
++	if (!old_blob || !new_blob)
++		return old_blob == new_blob;
++
++	return old_blob->length == new_blob->length &&
++	       !memcmp(old_blob->data, new_blob->data, old_blob->length);
++}
++EXPORT_SYMBOL(drm_connector_atomic_hdr10plus_vsif_equal);
++
+ /**
+  * drm_connector_set_vrr_capable_property - sets the variable refresh rate
+  * capable property for a connector
+diff --git a/include/drm/drm_connector.h b/include/drm/drm_connector.h
+index a46d1b1..53afa09 100644
+--- a/include/drm/drm_connector.h
++++ b/include/drm/drm_connector.h
+@@ -1396,6 +1396,13 @@ struct drm_connector_state {
+ 	 */
+ 	struct drm_property_blob *hdr_output_metadata;
+ 
++	/**
++	 * @hdr10plus_vsif:
++	 * DRM blob property HDR10PLUS_VSIF, the payload of the HDR10+ vendor-specific
++	 * InfoFrame (drm_hdr10plus.h); NULL, none
++	 */
++	struct drm_property_blob *hdr10plus_vsif;
++
+ 	/**
+ 	 * @hdmi: HDMI-related variable and properties. Filled by
+ 	 * @drm_atomic_helper_connector_hdmi_check().
+@@ -2937,6 +2944,9 @@ int drm_connector_attach_broadcast_rgb_property(struct drm_connector *connector)
+ int drm_connector_attach_dolby_vision_property(struct drm_connector *connector);
+ int drm_connector_attach_colorspace_property(struct drm_connector *connector);
+ void drm_connector_attach_hdr_output_metadata_property(struct drm_connector *connector);
++void drm_connector_attach_hdr10plus_vsif_property(struct drm_connector *connector);
++bool drm_connector_atomic_hdr10plus_vsif_equal(const struct drm_connector_state *old_state,
++					       const struct drm_connector_state *new_state);
+ bool drm_connector_atomic_hdr_metadata_equal(struct drm_connector_state *old_state,
+ 					     struct drm_connector_state *new_state);
+ int drm_mode_create_aspect_ratio_property(struct drm_device *dev);
+diff --git a/include/drm/drm_hdr10plus.h b/include/drm/drm_hdr10plus.h
+new file mode 100644
+index 0000000..c7904f3
+--- /dev/null
++++ b/include/drm/drm_hdr10plus.h
+@@ -0,0 +1,56 @@
++/* SPDX-License-Identifier: MIT */
++/*
++ * HDR10+ dynamic metadata out of a connector.
++ *
++ * HDR10PLUS_VSIF is the payload of the HDR10+ vendor-specific InfoFrame
++ * (type 0x81, version 1, length 27): the IEEE OUI 90-84-8B (least
++ * significant byte first: 0x8b 0x84 0x90) followed by 24 bytes of
++ * SMPTE ST 2094-40 metadata, laid out as the HDR10+ technical
++ * specification lays it out. The kernel does not interpret those 24
++ * bytes: user space provides them byte for byte, with the commit that
++ * flips the frame. A driver attaches the property only to connectors
++ * where it sends that InfoFrame in the vendor slot, from the commit
++ * that sets it and never as a change of mode.
++ */
++#ifndef __DRM_HDR10PLUS_H__
++#define __DRM_HDR10PLUS_H__
++
++#include <linux/errno.h>
++#include <linux/string.h>
++#include <linux/types.h>
++
++/* The payload: the OUI and 24 bytes */
++#define DRM_HDR10PLUS_VSIF_SIZE 27
++/* HDMI: header (type, version, length), checksum and payload */
++#define DRM_HDR10PLUS_INFOFRAME_SIZE (4 + DRM_HDR10PLUS_VSIF_SIZE)
++
++/* A payload as HDR10PLUS_VSIF takes it: 27 bytes, starting with the OUI. */
++static inline bool drm_hdr10plus_vsif_valid(const u8 *vsif, size_t size)
++{
++	return vsif && size == DRM_HDR10PLUS_VSIF_SIZE &&
++	       vsif[0] == 0x8b && vsif[1] == 0x84 && vsif[2] == 0x90;
++}
++
++/* Pack the HDR10+ vendor InfoFrame into buf. Size, or -errno. */
++static inline ssize_t drm_hdr10plus_hdmi_infoframe_pack(const u8 *vsif, size_t size,
++							u8 *buf, size_t buf_size)
++{
++	u8 sum = 0;
++	size_t i;
++
++	if (!drm_hdr10plus_vsif_valid(vsif, size))
++		return -EINVAL;
++	if (buf_size < DRM_HDR10PLUS_INFOFRAME_SIZE)
++		return -ENOSPC;
++	buf[0] = 0x81;
++	buf[1] = 0x01;
++	buf[2] = DRM_HDR10PLUS_VSIF_SIZE;
++	buf[3] = 0;
++	memcpy(&buf[4], vsif, DRM_HDR10PLUS_VSIF_SIZE);
++	for (i = 0; i < DRM_HDR10PLUS_INFOFRAME_SIZE; i++)
++		sum += buf[i];
++	buf[3] = (u8)(0x100 - sum);
++	return DRM_HDR10PLUS_INFOFRAME_SIZE;
++}
++
++#endif /* __DRM_HDR10PLUS_H__ */
+diff --git a/include/drm/drm_mode_config.h b/include/drm/drm_mode_config.h
+index 084517b..2e853ca 100644
+--- a/include/drm/drm_mode_config.h
++++ b/include/drm/drm_mode_config.h
+@@ -897,6 +897,13 @@ struct drm_mode_config {
+ 	 */
+ 	struct drm_property *hdr_output_metadata_property;
+ 
++	/**
++	 * @hdr10plus_vsif_property: connector property HDR10PLUS_VSIF, the
++	 * payload of the HDR10+ vendor-specific InfoFrame of each frame
++	 * (drm_hdr10plus.h)
++	 */
++	struct drm_property *hdr10plus_vsif_property;
++
+ 	/**
+ 	 * @content_protection_property: DRM ENUM property for content
+ 	 * protection. See drm_connector_attach_content_protection_property().
