@@ -31,6 +31,19 @@ What this tree adds to LibreELEC.tv:
 | LibreELEC's update menu offers this repository's releases, from `releases.json` on `main`, instead of LibreELEC's | `projects/RPi/devices/RPi5/patches/LibreELEC-settings/0001` |
 | `pi-overclock`: CPU and GPU overclocking with presets, a trial boot whose settings are kept only if its stability test passes, and a guard that turns an overclock off after boots that don't finish | `packages/sysutils/pi-overclock/`, `projects/RPi/devices/RPi5/config/overclock.txt` |
 | LibreELEC's settings: an Overclocking category (live clocks, temperature, fan and throttling, the presets, Apply and test, Revert to stock) | `projects/RPi/devices/RPi5/patches/LibreELEC-settings/0002` |
+| Linux: the DRM `HDR10PLUS_VSIF` connector blob property and the vc4 HDMI HDR10+ vendor InfoFrame (packed from each picture's dynamic metadata) | `projects/RPi/patches/linux/0009–0010` |
+| Kodi: HDR10+ reported from the EDID and the connector; the HDR10+ vendor InfoFrame of each picture | `projects/RPi/devices/RPi5/patches/kodi/0056–0057` |
+
+**HDR10+:** the tree also sends HDR10+ (dynamic HDR, vendor InfoFrame OUI
+`90-84-8B`): Kodi reads the HDR10+ block from the sink's EDID, the kernel
+exposes `HDR10PLUS_VSIF` on the connector, and the renderer packs the
+stream's HDR10+ SEI into the HDMI vendor InfoFrame for every picture. Tested
+on a Raspberry Pi 5 (8 GB) through a Philips Hue Play HDMI Sync Box 8K to a
+Samsung The Premiere LSP9T projector with a Sennheiser Ambeo Max soundbar:
+the projector shows HDR10+, Kodi's Player information reports the HDR10+
+source metadata, and Dolby TrueHD/Atmos 7.1 passes through. Details, screenshots
+and logs: [docs/HDR10PLUS.md](docs/HDR10PLUS.md). Built, tested and documented
+with the DeepSeek assistant.
 
 **Build:** as LibreELEC, `PROJECT=RPi DEVICE=RPi5 ARCH=aarch64 make image`.
 The engine's source is downloaded from this repository's release
